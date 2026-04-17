@@ -1,0 +1,192 @@
+#!/bin/bash
+#-------------------------------------------------------------------
+# slurm — submit a single job to BIFI Agustina via SLURM
+#
+# Inspired by vvtk_condor (github.com/amiguelartiaga/vvtk_condor)
+# Adapted for SLURM on BIFI Agustina cluster.
+#-------------------------------------------------------------------
+
+# help / no-args guard
+if [[ $# -eq 0 || "$1" == "--help" || "$1" == "-h" ]]; then
+    cat <<'HELP'
+Usage: slurm [OPTIONS] EXECUTABLE [ARGS...]
+
+Submit a job to BIFI Agustina via SLURM.
+Defaults: GPU partition (H100, rasmia_hopper), 1 node, blocking, any node.
+
+Options:
+  --noblock    Return immediately instead of waiting for the job to finish
+  --nogpu      CPU-only job on agustina_thin (alias: --cpu)
+  --ada        Use L40s GPUs (rasmia_ada) instead of H100
+    --cpus N     Request tasks per node (default: 1)
+  --nice       Run with lower priority (nice)
+  --node NAME  Pin job to a specific node
+  --help       Show this help message
+
+Examples:
+    slurm my_script.sh                        # H100 GPU job, blocking
+    slurm --noblock my_script.sh arg1 arg2    # GPU job, non-blocking
+    slurm --nogpu my_script.sh                # CPU-only job
+    slurm --ada my_script.sh                  # L40s GPU job
+    slurm --nice my_script.sh                 # Lower priority
+
+One-liner wrappers:
+    slurm_cpu      →  slurm --nogpu
+    slurm_ada      →  slurm --ada
+    slurm_nice     →  slurm --nice
+HELP
+    exit 0
+fi
+
+#-------------------------------------------------------------------
+# defaults
+BLOCK_MODE="block"
+PARTITION="rasmia_hopper"
+REQUEST_TASKS_PER_NODE=1
+NICE_MODE=false
+PIN_NODE=""
+
+#-------------------------------------------------------------------
+# parse options
+while [[ "$1" == --* ]]; do
+    case "$1" in
+        --noblock)
+            BLOCK_MODE="noblock"
+            shift
+            ;;
+        --nogpu|--cpu)
+            PARTITION="agustina_thin"
+            shift
+            ;;
+        --ada)
+            PARTITION="rasmia_ada"
+            shift
+            ;;
+        --cpus)
+            if [[ -z "$2" || "$2" == --* ]]; then
+                echo "ERROR: --cpus requires a number"
+                exit 1
+            fi
+            REQUEST_TASKS_PER_NODE="$2"
+            shift; shift
+            ;;
+        --nice)
+            NICE_MODE=true
+            shift
+            ;;
+        --node)
+            if [[ -z "$2" || "$2" == --* ]]; then
+                echo "ERROR: --node requires a node name"
+                exit 1
+            fi
+            PIN_NODE="$2"
+            shift; shift
+            ;;
+        *)
+            break
+            ;;
+    esac
+done
+
+if [[ $# -eq 0 ]]; then
+    echo "ERROR: No executable specified. Run 'slurm --help' for usage."
+    exit 1
+fi
+
+#-------------------------------------------------------------------
+# resolve executable
+EXECUTABLE=$(which "$1" 2>/dev/null || echo "$1")
+shift
+ARGS="$*"
+
+#-------------------------------------------------------------------
+# create log dir
+mkdir -p .slurm/
+
+#-------------------------------------------------------------------
+# base filename for logs
+tag="${EXECUTABLE##*/}"
+if [[ -n "$ARGS" ]]; then
+    tag_args="${ARGS// /_}"
+    tag_args="${tag_args//-/_}"
+    tag_args="${tag_args//\//_}"
+    tag="${tag}_${tag_args}"
+fi
+
+#-------------------------------------------------------------------
+# lock check
+lock_file=".slurm/${tag}.lock"
+if [[ -f "$lock_file" ]]; then
+    old_jobid=$(cat "$lock_file" 2>/dev/null)
+    if [[ -n "$old_jobid" ]] && squeue -j "$old_jobid" &>/dev/null && \
+       squeue -j "$old_jobid" -h 2>/dev/null | grep -q "$old_jobid"; then
+        echo -e "\e[1;31mWARNING: A job with the same name is already running (job $old_jobid)!\e[0m"
+        echo -e "\e[1;33mIf the previous job is no longer running, remove the lock:\e[0m"
+        echo -e "\e[1;33m  rm $lock_file\e[0m"
+        exit 1
+    else
+        rm -f "$lock_file"
+    fi
+fi
+
+#-------------------------------------------------------------------
+# build SLURM script
+slurm_script=".slurm/${tag}.sh"
+
+cat > "$slurm_script" << EOF
+#!/bin/bash
+#SBATCH -J ${tag}
+#SBATCH -o .slurm/${tag}.log
+#SBATCH -e .slurm/${tag}.err
+#SBATCH -N 1
+#SBATCH --ntasks-per-node=${REQUEST_TASKS_PER_NODE}
+#SBATCH -p ${PARTITION}
+EOF
+
+if [[ "$NICE_MODE" == true ]]; then
+    echo "#SBATCH --nice=1000" >> "$slurm_script"
+fi
+
+if [[ -n "$PIN_NODE" ]]; then
+    echo "#SBATCH --nodelist=${PIN_NODE}" >> "$slurm_script"
+fi
+
+cat >> "$slurm_script" << EOF
+
+# ---- user command ----
+${EXECUTABLE} ${ARGS}
+EOF
+
+chmod +x "$slurm_script"
+
+#-------------------------------------------------------------------
+# submit
+echo "Submitting to ${PARTITION}..."
+
+if [[ "$BLOCK_MODE" == "block" ]]; then
+    JOBID=$(sbatch --parsable "$slurm_script")
+    echo "$JOBID" > "$lock_file"
+    echo "Job $JOBID submitted. Waiting for completion..."
+
+    # poll until job finishes
+    while squeue -j "$JOBID" -h 2>/dev/null | grep -q "$JOBID"; do
+        sleep 5
+    done
+
+    rm -f "$lock_file"
+    echo "-----------------------------"
+    echo "Job $JOBID completed."
+    echo "-----------------------------"
+    if [[ -f ".slurm/${tag}.log" ]]; then
+        cat ".slurm/${tag}.log"
+    fi
+else
+    JOBID=$(sbatch --parsable "$slurm_script")
+    echo "$JOBID" > "$lock_file"
+    echo "Job $JOBID submitted (non-blocking)."
+fi
+
+echo "-----------------------------"
+echo "log output: .slurm/${tag}.log"
+echo "err output: .slurm/${tag}.err"
+echo "-----------------------------"

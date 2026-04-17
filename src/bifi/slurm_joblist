@@ -1,0 +1,57 @@
+#!/bin/bash
+#-------------------------------------------------------------------
+# slurm_joblist — show running SLURM jobs grouped by node
+#
+# Inspired by vvtk_condor/condor_joblist
+#-------------------------------------------------------------------
+
+if [[ "$1" == "--help" || "$1" == "-h" ]]; then
+    cat <<'HELP'
+Usage: slurm_joblist [--all | --me]
+
+Show running SLURM jobs grouped by node.
+
+Options:
+  --all   Show all users' jobs (default)
+  --me    Show only your jobs
+  --help  Show this help message
+HELP
+    exit 0
+fi
+
+FILTER=""
+if [[ "$1" == "--me" ]]; then
+    FILTER="-u $USER"
+fi
+
+squeue $FILTER -o "%.10i %.12P %.30j %.10u %.2t %.10M %.6D %R" --sort=R | \
+python3 <(
+cat << 'END'
+import sys
+from collections import defaultdict, OrderedDict
+
+header = None
+groups = defaultdict(list)
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    if header is None:
+        header = line
+        continue
+    groups[line.split()[-1]].append(line)
+
+groups = OrderedDict(sorted(groups.items()))
+
+print(header)
+for node, jobs in groups.items():
+    print("-" * 100)
+    for job in jobs:
+        print(job)
+
+total = sum(len(j) for j in groups.values())
+print("-" * 100)
+print(f"Total: {total} job(s) on {len(groups)} node(s)")
+END
+)

@@ -1,0 +1,176 @@
+#!/bin/bash
+#-------------------------------------------------------------------
+# slurm_list — submit one job per line in a list file
+#
+# Inspired by vvtk_condor/condor_list
+#-------------------------------------------------------------------
+
+# help / no-args guard
+if [[ $# -eq 0 || "$1" == "--help" || "$1" == "-h" ]]; then
+    cat <<'HELP'
+Usage: slurm_list [OPTIONS] EXECUTABLE [ARGS...] LIST_FILE
+
+Submit one job per line in LIST_FILE. Each job receives its line as
+the last argument.
+Defaults: GPU partition (H100, rasmia_hopper), 1 node, blocking, any node.
+
+Options:
+  --noblock    Return immediately instead of waiting for jobs to finish
+  --nogpu      CPU-only jobs on agustina_thin (alias: --cpu)
+  --ada        Use L40s GPUs (rasmia_ada) instead of H100
+    --cpus N     Request tasks per node (default: 1)
+  --nice       Run with lower priority
+  --node NAME  Pin jobs to a specific node
+  --help       Show this help message
+
+Examples:
+    slurm_list my_script.sh items.txt                   # GPU jobs, blocking
+    slurm_list --noblock my_script.sh items.txt         # GPU jobs, non-blocking
+    slurm_list --nogpu my_script.sh items.txt           # CPU-only jobs
+    slurm_list --cpus 4 my_script.sh items.txt          # Jobs with 4 tasks per node
+HELP
+    exit 0
+fi
+
+#-------------------------------------------------------------------
+# defaults
+BLOCK_MODE="block"
+PARTITION="rasmia_hopper"
+REQUEST_TASKS_PER_NODE=1
+NICE_MODE=false
+PIN_NODE=""
+
+#-------------------------------------------------------------------
+# parse options
+while [[ "$1" == --* ]]; do
+    case "$1" in
+        --noblock)
+            BLOCK_MODE="noblock"
+            shift
+            ;;
+        --nogpu|--cpu)
+            PARTITION="agustina_thin"
+            shift
+            ;;
+        --ada)
+            PARTITION="rasmia_ada"
+            shift
+            ;;
+        --cpus)
+            REQUEST_TASKS_PER_NODE="$2"; shift; shift ;;
+        --nice)
+            NICE_MODE=true; shift ;;
+        --node)
+            PIN_NODE="$2"; shift; shift ;;
+        *)
+            break ;;
+    esac
+done
+
+# last argument is LIST_FILE
+LIST_FILE=${!#}
+# all but the last argument form the command
+all_args=("$@")
+cmd_args=("${all_args[@]:0:$((${#all_args[@]}-1))}")
+
+if [[ ${#cmd_args[@]} -eq 0 ]]; then
+    echo "ERROR: No executable specified. Run 'slurm_list --help' for usage."
+    exit 1
+fi
+
+if [[ ! -f "$LIST_FILE" ]]; then
+    echo "ERROR: List file not found: $LIST_FILE"
+    exit 1
+fi
+
+EXECUTABLE=$(which "${cmd_args[0]}" 2>/dev/null || echo "${cmd_args[0]}")
+EXTRA_ARGS="${cmd_args[*]:1}"
+
+n_jobs=$(wc -l < "$LIST_FILE")
+if [[ "$n_jobs" -eq 0 ]]; then
+    echo "ERROR: List file is empty: $LIST_FILE"
+    exit 1
+fi
+
+#-------------------------------------------------------------------
+# create log dir
+mkdir -p .slurm/
+
+# base tag
+tag_parts="${cmd_args[*]} ${LIST_FILE##*/}"
+tag="${tag_parts// /_}"
+tag="${tag//-/_}"
+tag="${tag//\//_}"
+
+#-------------------------------------------------------------------
+# lock check
+lock_file=".slurm/${tag}.lock"
+if [[ -f "$lock_file" ]]; then
+    old_jobid=$(cat "$lock_file" 2>/dev/null)
+    if [[ -n "$old_jobid" ]] && squeue -j "$old_jobid" -h 2>/dev/null | grep -q "$old_jobid"; then
+        echo -e "\e[1;31mWARNING: A job with the same name is already running (job $old_jobid)!\e[0m"
+        echo -e "\e[1;33mRemove manually if stale:  rm $lock_file\e[0m"
+        exit 1
+    else
+        rm -f "$lock_file"
+    fi
+fi
+
+#-------------------------------------------------------------------
+# submit one job per line
+echo "Submitting ${n_jobs} jobs to ${PARTITION}..."
+
+job_ids=()
+i=0
+while IFS= read -r line || [[ -n "$line" ]]; do
+    ifile=$(printf "%03d" "$i")
+
+    slurm_script=".slurm/${tag}_${ifile}.sh"
+    cat > "$slurm_script" << EOF
+#!/bin/bash
+#SBATCH -J ${tag}_${ifile}
+#SBATCH -o .slurm/${tag}_${ifile}.log
+#SBATCH -e .slurm/${tag}_${ifile}.err
+#SBATCH -N 1
+#SBATCH --ntasks-per-node=${REQUEST_TASKS_PER_NODE}
+#SBATCH -p ${PARTITION}
+EOF
+    if [[ "$NICE_MODE" == true ]]; then
+        echo "#SBATCH --nice=1000" >> "$slurm_script"
+    fi
+    if [[ -n "$PIN_NODE" ]]; then
+        echo "#SBATCH --nodelist=${PIN_NODE}" >> "$slurm_script"
+    fi
+
+    cat >> "$slurm_script" << EOF
+
+# ---- user command ----
+${EXECUTABLE} ${EXTRA_ARGS} ${line}
+EOF
+
+    chmod +x "$slurm_script"
+    JOBID=$(sbatch --parsable "$slurm_script")
+    job_ids+=("$JOBID")
+    echo "  Job ${ifile}: $JOBID  (arg: ${line})"
+
+    i=$((i + 1))
+done < "$LIST_FILE"
+
+# save all job IDs to lock file
+printf "%s\n" "${job_ids[@]}" > "$lock_file"
+
+if [[ "$BLOCK_MODE" == "block" ]]; then
+    echo "Waiting for all ${#job_ids[@]} jobs to complete..."
+    for jid in "${job_ids[@]}"; do
+        while squeue -j "$jid" -h 2>/dev/null | grep -q "$jid"; do
+            sleep 5
+        done
+    done
+    rm -f "$lock_file"
+    echo "All jobs completed."
+fi
+
+echo "-----------------------------"
+echo "log output: .slurm/${tag}_[000-$(printf "%03d" $((n_jobs-1)))].log"
+echo "err output: .slurm/${tag}_[000-$(printf "%03d" $((n_jobs-1)))].err"
+echo "-----------------------------"

@@ -1,0 +1,4 @@
+#!/bin/bash
+# slurm_cpu — submit a CPU-only job (shortcut for: slurm --nogpu)
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+exec "$SCRIPT_DIR/slurm" --nogpu "$@"
